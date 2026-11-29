@@ -5516,7 +5516,7 @@ bool RenderingDeviceDriverVulkan::pipeline_cache_create(const Vector<uint8_t> &p
 				print_verbose("Invalid Vulkan pipelines cache magic number. Existing shader pipeline cache will be ignored, which may result in stuttering during gameplay.");
 			} else {
 				const uint8_t *loaded_buffer_start = p_data.ptr() + sizeof(PipelineCacheHeader);
-				uint32_t loaded_buffer_size = p_data.size() - sizeof(PipelineCacheHeader);
+				const size_t loaded_buffer_size = size_t(p_data.size()) - sizeof(PipelineCacheHeader);
 				const PipelineCacheHeader *current_header = (PipelineCacheHeader *)pipelines_cache.buffer.ptr();
 				if (loaded_header->data_hash != hash_murmur3_buffer(loaded_buffer_start, loaded_buffer_size) ||
 						loaded_header->data_size != loaded_buffer_size ||
@@ -5579,6 +5579,7 @@ Vector<uint8_t> RenderingDeviceDriverVulkan::pipeline_cache_serialize() {
 
 	size_t size = pipeline_cache_query_size();
 	ERR_FAIL_COND_V(!size, Vector<uint8_t>());
+	ERR_FAIL_COND_V_MSG(uint64_t(size) > UINT32_MAX, Vector<uint8_t>(), "Vulkan pipeline cache is too large to save.");
 	Vector<uint8_t> blob;
 	ERR_FAIL_COND_V(blob.resize(size + sizeof(PipelineCacheHeader)) != OK, Vector<uint8_t>());
 	memcpy(blob.ptrw(), pipelines_cache.buffer.ptr(), sizeof(PipelineCacheHeader));

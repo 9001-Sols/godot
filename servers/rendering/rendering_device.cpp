@@ -8663,13 +8663,20 @@ Error RenderingDevice::initialize(RenderingContextDriver *p_context, DisplayServ
 Vector<uint8_t> RenderingDevice::_load_pipeline_cache() {
 	DirAccess::make_dir_recursive_absolute(pipeline_cache_file_path.get_base_dir());
 
-	if (FileAccess::exists(pipeline_cache_file_path)) {
-		Error file_error;
-		Vector<uint8_t> file_data = FileAccess::get_file_as_bytes(pipeline_cache_file_path, &file_error);
-		return file_data;
-	} else {
+	Ref<FileAccess> f = FileAccess::open(pipeline_cache_file_path, FileAccess::READ);
+	if (f.is_null()) {
 		return Vector<uint8_t>();
 	}
+	const uint64_t file_size = f->get_length();
+	if (file_size == 0 || file_size > uint64_t(PTRDIFF_MAX)) {
+		return Vector<uint8_t>();
+	}
+	Vector<uint8_t> file_data;
+	if (file_data.reserve_exact(file_size) != OK || file_data.resize(file_size) != OK ||
+			f->get_buffer(file_data.ptrw(), file_size) != file_size) {
+		return Vector<uint8_t>();
+	}
+	return file_data;
 }
 
 void RenderingDevice::update_pipeline_cache(bool p_closing) {

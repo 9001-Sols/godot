@@ -30,6 +30,8 @@
 
 #include "hashfuncs.h"
 
+#include <cstring>
+
 uint32_t hash_murmur3_one_float(float p_in, uint32_t p_seed) {
 	union {
 		float f;
@@ -66,20 +68,18 @@ uint32_t hash_murmur3_one_double(double p_in, uint32_t p_seed) {
 	return hash_murmur3_one_64(u.i, p_seed);
 }
 
-uint32_t hash_murmur3_buffer(const void *key, int length, const uint32_t seed) {
-	// Although not required, this is a random prime number.
-	const uint8_t *data = (const uint8_t *)key;
-	const int nblocks = length / 4;
+uint32_t hash_murmur3_buffer(const void *key, size_t length, const uint32_t seed) {
+	const uint8_t *data = static_cast<const uint8_t *>(key);
 
 	uint32_t h1 = seed;
 
 	const uint32_t c1 = 0xcc9e2d51;
 	const uint32_t c2 = 0x1b873593;
 
-	const uint32_t *blocks = (const uint32_t *)(data + nblocks * 4);
-
-	for (int i = -nblocks; i; i++) {
-		uint32_t k1 = blocks[i];
+	for (size_t blocks = length / 4; blocks > 0; blocks--) {
+		uint32_t k1;
+		memcpy(&k1, data, sizeof(k1));
+		data += sizeof(k1);
 
 		k1 *= c1;
 		k1 = hash_rotl32(k1, 15);
@@ -90,19 +90,17 @@ uint32_t hash_murmur3_buffer(const void *key, int length, const uint32_t seed) {
 		h1 = h1 * 5 + 0xe6546b64;
 	}
 
-	const uint8_t *tail = (const uint8_t *)(data + nblocks * 4);
-
 	uint32_t k1 = 0;
 
 	switch (length & 3) {
 		case 3:
-			k1 ^= tail[2] << 16;
+			k1 ^= data[2] << 16;
 			[[fallthrough]];
 		case 2:
-			k1 ^= tail[1] << 8;
+			k1 ^= data[1] << 8;
 			[[fallthrough]];
 		case 1:
-			k1 ^= tail[0];
+			k1 ^= data[0];
 			k1 *= c1;
 			k1 = hash_rotl32(k1, 15);
 			k1 *= c2;
@@ -110,7 +108,7 @@ uint32_t hash_murmur3_buffer(const void *key, int length, const uint32_t seed) {
 	};
 
 	// Finalize with additional bit mixing.
-	h1 ^= length;
+	h1 ^= static_cast<uint32_t>(length);
 	return hash_fmix32(h1);
 }
 
