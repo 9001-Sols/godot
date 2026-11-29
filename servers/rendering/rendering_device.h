@@ -1233,6 +1233,8 @@ private:
 
 	bool pipeline_cache_enabled = false;
 	size_t pipeline_cache_size = 0;
+	uint64_t pipeline_cache_max_size = 0;
+	bool pipeline_cache_over_limit = false;
 	String pipeline_cache_file_path;
 	WorkerThreadPool::TaskID pipeline_cache_save_task = WorkerThreadPool::INVALID_TASK_ID;
 	Thread pipeline_cache_background_thread;
@@ -1240,6 +1242,8 @@ private:
 	SafeNumeric<uint64_t> pipeline_cache_revision;
 
 	Vector<uint8_t> _load_pipeline_cache();
+	void _discard_pipeline_cache();
+	void _mark_pipeline_cache_over_limit();
 	static void _save_pipeline_cache(void *p_data);
 	static void _save_pipeline_cache_in_background(void *p_data);
 	bool _wait_for_pipeline_cache_idle() const;

@@ -64,6 +64,7 @@
 static constexpr const char *PIPELINE_CACHE_BACKGROUND_SAVE = "rendering/rendering_device/pipeline_cache/background_save";
 [[maybe_unused]] static constexpr const char *PIPELINE_CACHE_BACKGROUND_READY = "rendering/rendering_device/pipeline_cache/background_save_ready";
 static constexpr const char *PIPELINE_CACHE_BACKGROUND_TICKET = "rendering/rendering_device/pipeline_cache/background_save_ticket";
+static constexpr const char *PIPELINE_CACHE_BACKGROUND_OVER_LIMIT = "rendering/rendering_device/pipeline_cache/background_save_over_limit";
 
 #define ERR_RENDER_THREAD_MSG String("This function (") + String(__func__) + String(") can only be called from the render thread. ")
 #define ERR_RENDER_THREAD_GUARD() ERR_FAIL_COND_MSG(render_thread_id != Thread::get_caller_id(), ERR_RENDER_THREAD_MSG);
@@ -8637,6 +8638,8 @@ Error RenderingDevice::initialize(RenderingContextDriver *p_context, DisplayServ
 		}
 		pipeline_cache_file_path += ".cache";
 
+		const int64_t max_size_mib = CLAMP(int64_t(GLOBAL_GET("rendering/rendering_device/pipeline_cache/max_size_mb")), int64_t(1), int64_t(4095));
+		pipeline_cache_max_size = MIN(uint64_t(max_size_mib) * 1024 * 1024, uint64_t(PTRDIFF_MAX));
 		Vector<uint8_t> cache_data = _load_pipeline_cache();
 		pipeline_cache_enabled = driver->pipeline_cache_create(cache_data);
 		if (pipeline_cache_enabled) {
@@ -8668,7 +8671,12 @@ Vector<uint8_t> RenderingDevice::_load_pipeline_cache() {
 		return Vector<uint8_t>();
 	}
 	const uint64_t file_size = f->get_length();
-	if (file_size == 0 || file_size > uint64_t(PTRDIFF_MAX)) {
+	if (file_size > pipeline_cache_max_size) {
+		f.unref();
+		_discard_pipeline_cache();
+		return Vector<uint8_t>();
+	}
+	if (file_size == 0) {
 		return Vector<uint8_t>();
 	}
 	Vector<uint8_t> file_data;
@@ -8677,6 +8685,23 @@ Vector<uint8_t> RenderingDevice::_load_pipeline_cache() {
 		return Vector<uint8_t>();
 	}
 	return file_data;
+}
+
+void RenderingDevice::_discard_pipeline_cache() {
+	print_verbose(vformat("Discarding PSO cache at the %d MiB size limit.", pipeline_cache_max_size / (1024 * 1024)));
+	const Error err = DirAccess::remove_absolute(pipeline_cache_file_path);
+	if (err != OK && FileAccess::exists(pipeline_cache_file_path)) {
+		WARN_PRINT(vformat("Could not discard pipeline cache '%s'.", pipeline_cache_file_path));
+	}
+}
+
+void RenderingDevice::_mark_pipeline_cache_over_limit() {
+	if (pipeline_cache_over_limit) {
+		return;
+	}
+	pipeline_cache_over_limit = true;
+	ProjectSettings::get_singleton()->set_setting(PIPELINE_CACHE_BACKGROUND_OVER_LIMIT, true);
+	_discard_pipeline_cache();
 }
 
 void RenderingDevice::update_pipeline_cache(bool p_closing) {
@@ -8706,26 +8731,22 @@ void RenderingDevice::update_pipeline_cache(bool p_closing) {
 			}
 		}
 	}
+	if (pipeline_cache_over_limit) {
+		return;
+	}
 
-	{
-		size_t new_pipelines_cache_size = driver->pipeline_cache_query_size();
-		ERR_FAIL_COND(!new_pipelines_cache_size);
-		size_t difference = new_pipelines_cache_size - pipeline_cache_size;
-
-		bool must_save = false;
-
-		if (p_closing) {
-			must_save = difference > 0;
-		} else {
-			float save_interval = GLOBAL_GET("rendering/rendering_device/pipeline_cache/save_chunk_size_mb");
-			must_save = difference > 0 && difference / (1024.0f * 1024.0f) >= save_interval;
-		}
-
-		if (must_save) {
-			pipeline_cache_size = new_pipelines_cache_size;
-		} else {
+	const size_t new_size = driver->pipeline_cache_query_size();
+	ERR_FAIL_COND(!new_size);
+	pipeline_cache_over_limit = new_size > pipeline_cache_max_size;
+	if (!pipeline_cache_over_limit) {
+		if (new_size <= pipeline_cache_size) {
 			return;
 		}
+		const float save_interval = GLOBAL_GET("rendering/rendering_device/pipeline_cache/save_chunk_size_mb");
+		if (!p_closing && (new_size - pipeline_cache_size) / (1024.0f * 1024.0f) < save_interval) {
+			return;
+		}
+		pipeline_cache_size = new_size;
 	}
 
 	if (p_closing) {
@@ -8739,9 +8760,20 @@ void RenderingDevice::_save_pipeline_cache(void *p_data) {
 	RenderingDevice *self = static_cast<RenderingDevice *>(p_data);
 
 	self->_thread_safe_.lock();
-	Vector<uint8_t> cache_blob = self->driver->pipeline_cache_serialize();
+	Vector<uint8_t> cache_blob;
+	if (!self->pipeline_cache_over_limit) {
+		cache_blob = self->driver->pipeline_cache_serialize();
+		if (uint64_t(cache_blob.size()) > self->pipeline_cache_max_size) {
+			self->pipeline_cache_over_limit = true;
+		}
+	}
+	const bool over_limit = self->pipeline_cache_over_limit;
 	self->_thread_safe_.unlock();
 
+	if (over_limit) {
+		self->_discard_pipeline_cache();
+		return;
+	}
 	if (cache_blob.is_empty()) {
 		return;
 	}
@@ -8838,13 +8870,21 @@ void RenderingDevice::_save_pipeline_cache_in_background(void *p_data) {
 		}
 		const uint64_t revision = self->pipeline_cache_revision.get();
 		const size_t size = revision == persisted_revision ? persisted_size : self->driver->pipeline_cache_query_size();
+		if (size > self->pipeline_cache_max_size) {
+			self->_mark_pipeline_cache_over_limit();
+			persisted_size = size;
+		}
 		bool current = size != 0 && size <= persisted_size;
-		if (size > persisted_size && (checkpoint || size - persisted_size >= chunk || start - last_save >= 5'000'000) &&
+		if (!self->pipeline_cache_over_limit && size > persisted_size && (checkpoint || size - persisted_size >= chunk || start - last_save >= 5'000'000) &&
 				self->_wait_for_pipeline_cache_idle()) {
 			const uint64_t snapshot_start = OS::get_singleton()->get_ticks_usec();
 			Vector<uint8_t> blob = self->driver->pipeline_cache_serialize();
 			print_verbose(vformat("PSO cache background snapshot: %d us (rendering-device mutex not acquired)", OS::get_singleton()->get_ticks_usec() - snapshot_start));
-			if (!blob.is_empty() && self->_wait_for_pipeline_cache_idle() && self->_write_pipeline_cache_in_background(blob)) {
+			if (uint64_t(blob.size()) > self->pipeline_cache_max_size) {
+				self->_mark_pipeline_cache_over_limit();
+				persisted_size = size;
+				current = true;
+			} else if (!blob.is_empty() && self->_wait_for_pipeline_cache_idle() && self->_write_pipeline_cache_in_background(blob)) {
 				persisted_size = size;
 				last_save = OS::get_singleton()->get_ticks_usec();
 				current = true;
