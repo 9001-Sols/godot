@@ -1235,9 +1235,15 @@ private:
 	size_t pipeline_cache_size = 0;
 	String pipeline_cache_file_path;
 	WorkerThreadPool::TaskID pipeline_cache_save_task = WorkerThreadPool::INVALID_TASK_ID;
+	Thread pipeline_cache_background_thread;
+	SafeFlag pipeline_cache_background_stop;
+	SafeNumeric<uint64_t> pipeline_cache_revision;
 
 	Vector<uint8_t> _load_pipeline_cache();
 	static void _save_pipeline_cache(void *p_data);
+	static void _save_pipeline_cache_in_background(void *p_data);
+	bool _wait_for_pipeline_cache_idle() const;
+	bool _write_pipeline_cache_in_background(const Vector<uint8_t> &p_blob);
 
 	struct ComputePipeline {
 		RID shader;

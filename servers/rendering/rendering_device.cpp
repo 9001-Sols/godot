@@ -45,12 +45,25 @@
 
 #include "modules/modules_enabled.gen.h"
 
+#if defined(WINDOWS_ENABLED)
+#include <windows.h>
+#elif defined(LINUXBSD_ENABLED) && defined(__linux__)
+#include <linux/ioprio.h>
+#include <sys/resource.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
+
 #ifdef MODULE_GLSLANG_ENABLED
 #include "modules/glslang/shader_compile.h"
 #endif
 
 #define FORCE_SEPARATE_PRESENT_QUEUE 0
 #define PRINT_FRAMEBUFFER_FORMAT 0
+
+static constexpr const char *PIPELINE_CACHE_BACKGROUND_SAVE = "rendering/rendering_device/pipeline_cache/background_save";
+[[maybe_unused]] static constexpr const char *PIPELINE_CACHE_BACKGROUND_READY = "rendering/rendering_device/pipeline_cache/background_save_ready";
+static constexpr const char *PIPELINE_CACHE_BACKGROUND_TICKET = "rendering/rendering_device/pipeline_cache/background_save_ticket";
 
 #define ERR_RENDER_THREAD_MSG String("This function (") + String(__func__) + String(") can only be called from the render thread. ")
 #define ERR_RENDER_THREAD_GUARD() ERR_FAIL_COND_MSG(render_thread_id != Thread::get_caller_id(), ERR_RENDER_THREAD_MSG);
@@ -8629,6 +8642,15 @@ Error RenderingDevice::initialize(RenderingContextDriver *p_context, DisplayServ
 		if (pipeline_cache_enabled) {
 			pipeline_cache_size = driver->pipeline_cache_query_size();
 			print_verbose(vformat("Startup PSO cache (%.1f MiB)", pipeline_cache_size / (1024.0f * 1024.0f)));
+#if defined(THREADS_ENABLED) && (defined(WINDOWS_ENABLED) || (defined(LINUXBSD_ENABLED) && defined(__linux__)))
+			if (!Engine::get_singleton()->is_editor_hint() && driver->get_api_name() == "Vulkan" &&
+					int(ProjectSettings::get_singleton()->get_setting(PIPELINE_CACHE_BACKGROUND_SAVE, 0)) > 0) {
+				Thread::Settings settings;
+				settings.priority = Thread::PRIORITY_LOW;
+				pipeline_cache_background_thread.start(&_save_pipeline_cache_in_background, this, settings);
+				ProjectSettings::get_singleton()->set_setting(PIPELINE_CACHE_BACKGROUND_READY, true);
+			}
+#endif
 		}
 	}
 
@@ -8651,6 +8673,18 @@ Vector<uint8_t> RenderingDevice::_load_pipeline_cache() {
 }
 
 void RenderingDevice::update_pipeline_cache(bool p_closing) {
+	if (pipeline_cache_background_thread.is_started()) {
+		if (p_closing) {
+			uint64_t start = OS::get_singleton()->get_ticks_usec();
+			pipeline_cache_background_stop.set();
+			pipeline_cache_background_thread.wait_to_finish();
+			print_verbose(vformat("PSO cache quit wait: %d us", OS::get_singleton()->get_ticks_usec() - start));
+		} else {
+			pipeline_cache_revision.increment();
+		}
+		return;
+	}
+
 	_THREAD_SAFE_METHOD_
 
 	{
@@ -8709,6 +8743,116 @@ void RenderingDevice::_save_pipeline_cache(void *p_data) {
 	Ref<FileAccess> f = FileAccess::open(self->pipeline_cache_file_path, FileAccess::WRITE, nullptr);
 	if (f.is_valid()) {
 		f->store_buffer(cache_blob);
+	}
+}
+
+bool RenderingDevice::_wait_for_pipeline_cache_idle() const {
+	while (!pipeline_cache_background_stop.is_set()) {
+		if (int(ProjectSettings::get_singleton()->get_setting(PIPELINE_CACHE_BACKGROUND_SAVE, 0)) >= 2) {
+			return true;
+		}
+		OS::get_singleton()->delay_usec(4000);
+	}
+	return false;
+}
+
+bool RenderingDevice::_write_pipeline_cache_in_background(const Vector<uint8_t> &p_blob) {
+	if (!_wait_for_pipeline_cache_idle()) {
+		return false;
+	}
+
+	String pending_path = pipeline_cache_file_path + vformat(".%d.%d.tmp", OS::get_singleton()->get_process_id(), OS::get_singleton()->get_ticks_usec());
+	Ref<FileAccess> file = FileAccess::open(pending_path, FileAccess::WRITE);
+	if (file.is_null()) {
+		return false;
+	}
+
+	constexpr uint64_t chunk_size = 256 * 1024;
+	const uint64_t size = p_blob.size();
+	bool complete = true;
+	for (uint64_t offset = 0; offset < size; offset += chunk_size) {
+		if (!_wait_for_pipeline_cache_idle() || !file->store_buffer(p_blob.ptr() + offset, MIN(chunk_size, size - offset))) {
+			complete = false;
+			break;
+		}
+	}
+	if (complete && _wait_for_pipeline_cache_idle()) {
+		file->flush();
+		complete = file->get_error() == OK;
+	} else {
+		complete = false;
+	}
+	file->close();
+
+	if (complete && _wait_for_pipeline_cache_idle() && FileAccess::get_size(pending_path) == int64_t(size)) {
+#ifdef WINDOWS_ENABLED
+		const ProjectSettings *settings = ProjectSettings::get_singleton();
+		const auto native_path = [settings](const String &p_path) {
+			String path = settings->globalize_path(p_path).replace_char('/', '\\');
+			return path.is_network_share_path() || path.begins_with(R"(\\?\)") ? path : R"(\\?\)" + path;
+		};
+		const String src = native_path(pending_path);
+		const String dst = native_path(pipeline_cache_file_path);
+		if (MoveFileExW((LPCWSTR)src.utf16().get_data(), (LPCWSTR)dst.utf16().get_data(), MOVEFILE_REPLACE_EXISTING)) {
+			return true;
+		}
+#else
+		if (DirAccess::rename_absolute(pending_path, pipeline_cache_file_path) == OK) {
+			return true;
+		}
+#endif
+	}
+	DirAccess::remove_absolute(pending_path);
+	return false;
+}
+
+void RenderingDevice::_save_pipeline_cache_in_background(void *p_data) {
+	RenderingDevice *self = static_cast<RenderingDevice *>(p_data);
+#if defined(WINDOWS_ENABLED)
+	ERR_FAIL_COND(!SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN));
+#elif defined(LINUXBSD_ENABLED) && defined(__linux__)
+	ERR_FAIL_COND(setpriority(PRIO_PROCESS, 0, 10) != 0);
+	ERR_FAIL_COND(syscall(SYS_ioprio_set, IOPRIO_WHO_PROCESS, 0, IOPRIO_PRIO_VALUE(IOPRIO_CLASS_IDLE, 0)) != 0);
+#endif
+	Thread::set_name("PipelineCacheSave");
+	uint64_t last_save = OS::get_singleton()->get_ticks_usec();
+	uint64_t persisted_revision = 0;
+	size_t persisted_size = self->pipeline_cache_size;
+	const double chunk_mb = GLOBAL_GET("rendering/rendering_device/pipeline_cache/save_chunk_size_mb");
+	const size_t chunk = size_t(MAX(chunk_mb, 0.0) * 1024 * 1024);
+	ProjectSettings *settings = ProjectSettings::get_singleton();
+	while (self->_wait_for_pipeline_cache_idle()) {
+		const uint64_t start = OS::get_singleton()->get_ticks_usec();
+		const int64_t request = settings->get_setting(PIPELINE_CACHE_BACKGROUND_SAVE, 0);
+		const bool checkpoint = request > 2;
+		if (checkpoint && int64_t(settings->get_setting(PIPELINE_CACHE_BACKGROUND_TICKET, 0)) == request) {
+			OS::get_singleton()->delay_usec(4000);
+			continue;
+		}
+		const uint64_t revision = self->pipeline_cache_revision.get();
+		const size_t size = revision == persisted_revision ? persisted_size : self->driver->pipeline_cache_query_size();
+		bool current = size != 0 && size <= persisted_size;
+		if (size > persisted_size && (checkpoint || size - persisted_size >= chunk || start - last_save >= 5'000'000) &&
+				self->_wait_for_pipeline_cache_idle()) {
+			const uint64_t snapshot_start = OS::get_singleton()->get_ticks_usec();
+			Vector<uint8_t> blob = self->driver->pipeline_cache_serialize();
+			print_verbose(vformat("PSO cache background snapshot: %d us (rendering-device mutex not acquired)", OS::get_singleton()->get_ticks_usec() - snapshot_start));
+			if (!blob.is_empty() && self->_wait_for_pipeline_cache_idle() && self->_write_pipeline_cache_in_background(blob)) {
+				persisted_size = size;
+				last_save = OS::get_singleton()->get_ticks_usec();
+				current = true;
+				print_verbose(vformat("Updated PSO cache (%.1f MiB)", blob.size() / (1024.0f * 1024.0f)));
+			}
+		}
+		if (current) {
+			persisted_revision = revision;
+			if (checkpoint) {
+				settings->set_setting(PIPELINE_CACHE_BACKGROUND_TICKET, request);
+			}
+		}
+		for (int i = 0; i < 25 && !self->pipeline_cache_background_stop.is_set(); i++) {
+			OS::get_singleton()->delay_usec(4000);
+		}
 	}
 }
 
@@ -8896,6 +9040,8 @@ uint64_t RenderingDevice::limit_get(Limit p_limit) const {
 
 void RenderingDevice::finalize() {
 	ERR_RENDER_THREAD_GUARD();
+
+	pipeline_cache_background_stop.set();
 
 	if (!frames.is_empty()) {
 		// Wait for all frames to have finished rendering.

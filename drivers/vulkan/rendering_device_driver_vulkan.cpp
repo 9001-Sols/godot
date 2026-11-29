@@ -5502,7 +5502,6 @@ bool RenderingDeviceDriverVulkan::pipeline_cache_create(const Vector<uint8_t> &p
 	}
 	caching_instance_count++;
 
-	pipelines_cache.current_size = 0;
 	pipelines_cache.buffer.resize(sizeof(PipelineCacheHeader));
 
 	// Parse.
@@ -5528,7 +5527,6 @@ bool RenderingDeviceDriverVulkan::pipeline_cache_create(const Vector<uint8_t> &p
 						loaded_header->driver_abi != current_header->driver_abi) {
 					print_verbose("Invalid Vulkan pipelines cache header. This may be due to an engine change, GPU change or graphics driver version change. Existing shader pipeline cache will be ignored, which may result in stuttering during gameplay.");
 				} else {
-					pipelines_cache.current_size = loaded_buffer_size;
 					pipelines_cache.buffer = p_data;
 				}
 			}
@@ -5569,28 +5567,33 @@ size_t RenderingDeviceDriverVulkan::pipeline_cache_query_size() {
 	// FIXME:
 	// We're letting the cache grow unboundedly. We may want to set at limit and see if implementations use LRU or the like.
 	// If we do, we won't be able to assume any longer that the cache is dirty if, and only if, it has grown.
-	VkResult err = vkGetPipelineCacheData(vk_device, pipelines_cache.vk_cache, &pipelines_cache.current_size, nullptr);
+	size_t size = 0;
+	VkResult err = vkGetPipelineCacheData(vk_device, pipelines_cache.vk_cache, &size, nullptr);
 	ERR_FAIL_COND_V_MSG(err, 0, vformat("Couldn't get Vulkan pipeline cache data (VkResult error %d).", err));
 
-	return pipelines_cache.current_size;
+	return size;
 }
 
 Vector<uint8_t> RenderingDeviceDriverVulkan::pipeline_cache_serialize() {
 	DEV_ASSERT(pipelines_cache.vk_cache);
 
+	size_t size = pipeline_cache_query_size();
+	ERR_FAIL_COND_V(!size, Vector<uint8_t>());
 	Vector<uint8_t> blob;
-	blob.resize(pipelines_cache.current_size + sizeof(PipelineCacheHeader));
+	ERR_FAIL_COND_V(blob.resize(size + sizeof(PipelineCacheHeader)) != OK, Vector<uint8_t>());
 	memcpy(blob.ptrw(), pipelines_cache.buffer.ptr(), sizeof(PipelineCacheHeader));
 
-	VkResult err = vkGetPipelineCacheData(vk_device, pipelines_cache.vk_cache, &pipelines_cache.current_size, blob.ptrw() + sizeof(PipelineCacheHeader));
-	// Incomplete is OK because the cache may have grown since the size was queried (unless when exiting).
-	ERR_FAIL_COND_V_MSG(err != VK_SUCCESS && err != VK_INCOMPLETE, Vector<uint8_t>(), vformat("Couldn't get Vulkan pipeline cache data (VkResult error %d).", err));
+	VkResult err = vkGetPipelineCacheData(vk_device, pipelines_cache.vk_cache, &size, blob.ptrw() + sizeof(PipelineCacheHeader));
+	if (err == VK_INCOMPLETE) {
+		return Vector<uint8_t>();
+	}
+	ERR_FAIL_COND_V_MSG(err != VK_SUCCESS, Vector<uint8_t>(), vformat("Couldn't get Vulkan pipeline cache data (VkResult error %d).", err));
 
-	blob.resize(pipelines_cache.current_size + sizeof(PipelineCacheHeader));
+	blob.resize(size + sizeof(PipelineCacheHeader));
 
 	PipelineCacheHeader *header = (PipelineCacheHeader *)blob.ptrw();
-	header->data_size = pipelines_cache.current_size;
-	header->data_hash = hash_murmur3_buffer(blob.ptr() + sizeof(PipelineCacheHeader), pipelines_cache.current_size);
+	header->data_size = size;
+	header->data_hash = hash_murmur3_buffer(blob.ptr() + sizeof(PipelineCacheHeader), size);
 
 	return blob;
 }
