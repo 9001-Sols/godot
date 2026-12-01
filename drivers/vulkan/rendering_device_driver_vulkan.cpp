@@ -3181,9 +3181,11 @@ void RenderingDeviceDriverVulkan::_crash_fence_diagnostics(Fence *p_fence, uint6
 		_err_print_error_asap("=== End Vulkan fence diagnostics ===");
 	}
 	// Keep the existing breadcrumbs and device fault report on device loss.
-	// A timeout skips these driver queries and goes straight to the minidump trap.
+	// A timeout reads only the breadcrumbs (host-visible memory), skips the driver's fault queries and goes to the minidump trap.
 	if (p_device_lost) {
 		print_lost_device_info();
+	} else {
+		_print_breadcrumbs();
 	}
 	CRASH_NOW_MSG(p_reason);
 }
@@ -3218,15 +3220,14 @@ Error RenderingDeviceDriverVulkan::fence_wait(FenceID p_fence) {
 	ERR_FAIL_COND_V_MSG(fence_status != VK_SUCCESS && fence_status != VK_NOT_READY, FAILED, vformat("Couldn't query Vulkan fence (VkResult error %d).", fence_status));
 	if (fence_status == VK_NOT_READY) {
 		const uint64_t started_usec = OS::get_singleton()->get_ticks_usec();
+		// Count only the time spent in the waits, so a suspended process (debugger, dump writer, sleep) does not reach the deadline.
+		uint64_t waited_usec = 0;
 		bool warned = false;
 		while (true) {
-			uint64_t elapsed_usec = OS::get_singleton()->get_ticks_usec() - started_usec;
-			if (fence_timeout_usec != 0 && elapsed_usec >= fence_timeout_usec) {
-				_crash_fence_diagnostics(fence, elapsed_usec, "Vulkan fence wait timed out");
-			}
-			const uint64_t slice_usec = fence_timeout_usec == 0 ? 1000000 : MIN(uint64_t(1000000), fence_timeout_usec - elapsed_usec);
+			const uint64_t slice_usec = fence_timeout_usec == 0 ? 1000000 : MIN(uint64_t(1000000), fence_timeout_usec - waited_usec);
 			VkResult wait_result = vkWaitForFences(vk_device, 1, &fence->vk_fence, VK_TRUE, slice_usec * 1000);
-			elapsed_usec = OS::get_singleton()->get_ticks_usec() - started_usec;
+			const uint64_t elapsed_usec = OS::get_singleton()->get_ticks_usec() - started_usec;
+			waited_usec += slice_usec;
 			if (wait_result == VK_ERROR_DEVICE_LOST) {
 				_crash_fence_diagnostics(fence, elapsed_usec, "VK_ERROR_DEVICE_LOST from vkWaitForFences", true);
 			}
@@ -3243,6 +3244,9 @@ Error RenderingDeviceDriverVulkan::fence_wait(FenceID p_fence) {
 				break;
 			}
 			ERR_FAIL_COND_V_MSG(wait_result != VK_TIMEOUT, FAILED, vformat("Couldn't wait for Vulkan fence (VkResult error %d).", wait_result));
+			if (fence_timeout_usec != 0 && waited_usec >= fence_timeout_usec) {
+				_crash_fence_diagnostics(fence, elapsed_usec, "Vulkan fence wait timed out");
+			}
 		}
 	}
 
@@ -7245,7 +7249,7 @@ void RenderingDeviceDriverVulkan::on_device_lost() const {
 	_err_print_error(FUNCTION_STR, __FILE__, __LINE__, context_driver->get_driver_and_device_memory_report());
 }
 
-void RenderingDeviceDriverVulkan::print_lost_device_info() {
+void RenderingDeviceDriverVulkan::_print_breadcrumbs() {
 #if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
 	{
 		String error_msg = "Printing last known breadcrumbs in reverse order (last executed first).";
@@ -7363,6 +7367,10 @@ void RenderingDeviceDriverVulkan::print_lost_device_info() {
 		_err_print_error(FUNCTION_STR, __FILE__, __LINE__, "Couldn't map breadcrumb buffer. VkResult = " + itos(map_result));
 	}
 #endif
+}
+
+void RenderingDeviceDriverVulkan::print_lost_device_info() {
+	_print_breadcrumbs();
 	on_device_lost();
 }
 
