@@ -7861,7 +7861,9 @@ void RenderingDevice::_draw_command_begin_label(String p_label_name, const Color
 void RenderingDevice::draw_command_begin_label(const Span<char> p_label_name, const Color &p_color) {
 	ERR_RENDER_THREAD_GUARD();
 
-	if (!context->is_debug_utils_enabled()) {
+	// The driver can record labels as breadcrumbs, which name the last pass that the GPU started before a hang.
+	static const bool breadcrumb_labels = OS::get_singleton()->get_environment("GODOT_BREADCRUMB_LABELS") == "1";
+	if (!context->is_debug_utils_enabled() && !breadcrumb_labels) {
 		return;
 	}
 

@@ -229,6 +229,9 @@ private:
 	BufferID breadcrumb_buffer;
 	uint32_t breadcrumb_offset = 0u;
 	uint32_t breadcrumb_id = 0u;
+	// Names of the labels that were inserted as breadcrumbs, by buffer entry. Empty for phase breadcrumbs.
+	LocalVector<CharString> breadcrumb_labels;
+	void _write_breadcrumb(VkCommandBuffer p_command_buffer, uint32_t p_data, const char *p_label);
 #endif
 
 public:

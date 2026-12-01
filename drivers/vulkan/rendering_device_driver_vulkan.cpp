@@ -86,6 +86,7 @@
 
 #if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
 static const uint32_t BREADCRUMB_BUFFER_ENTRIES = 512u;
+static const uint32_t BREADCRUMB_LABEL = 0x7fffu << 16u;
 #endif
 
 static const uint32_t MAX_DYNAMIC_BUFFERS = 8u; // Minimum guaranteed by Vulkan.
@@ -1882,6 +1883,9 @@ Error RenderingDeviceDriverVulkan::initialize(uint32_t p_device_index, uint32_t 
 
 #if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
 	breadcrumb_buffer = buffer_create(2u * sizeof(uint32_t) * BREADCRUMB_BUFFER_ENTRIES, BufferUsageBits::BUFFER_USAGE_TRANSFER_TO_BIT, MemoryAllocationType::MEMORY_ALLOCATION_TYPE_CPU, UINT64_MAX);
+	if (OS::get_singleton()->get_environment("GODOT_BREADCRUMB_LABELS") == "1") {
+		breadcrumb_labels.resize(BREADCRUMB_BUFFER_ENTRIES);
+	}
 #endif
 
 #if defined(SWAPPY_FRAME_PACING_ENABLED)
@@ -7066,6 +7070,11 @@ void RenderingDeviceDriverVulkan::command_timestamp_write(CommandBufferID p_cmd_
 
 void RenderingDeviceDriverVulkan::command_begin_label(CommandBufferID p_cmd_buffer, const char *p_label_name, const Color &p_color) {
 	const CommandBufferInfo *command_buffer = (const CommandBufferInfo *)p_cmd_buffer.id;
+#if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
+	if (!breadcrumb_labels.is_empty()) {
+		_write_breadcrumb(command_buffer->vk_command_buffer, BREADCRUMB_LABEL, p_label_name);
+	}
+#endif
 	const RenderingContextDriverVulkan::Functions &functions = context_driver->functions_get();
 	if (!functions.CmdBeginDebugUtilsLabelEXT) {
 		if (functions.CmdDebugMarkerBeginEXT) {
@@ -7161,16 +7170,25 @@ void RenderingDeviceDriverVulkan::command_insert_breadcrumb(CommandBufferID p_cm
 				0, 1u, &memoryBarrier, 0u, nullptr, 0u, nullptr);
 	}
 
+	_write_breadcrumb(command_buffer->vk_command_buffer, p_data, nullptr);
+#endif
+}
+
+#if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
+void RenderingDeviceDriverVulkan::_write_breadcrumb(VkCommandBuffer p_command_buffer, uint32_t p_data, const char *p_label) {
+	if (!breadcrumb_labels.is_empty()) {
+		breadcrumb_labels[breadcrumb_offset / (sizeof(uint32_t) * 2u)] = p_label == nullptr ? CharString() : CharString(p_label);
+	}
 	// We write to a circular buffer. If you're getting barrier sync errors here,
 	// increase the value of BREADCRUMB_BUFFER_ENTRIES.
-	vkCmdFillBuffer(command_buffer->vk_command_buffer, ((BufferInfo *)breadcrumb_buffer.id)->vk_buffer, breadcrumb_offset, sizeof(uint32_t), breadcrumb_id++);
-	vkCmdFillBuffer(command_buffer->vk_command_buffer, ((BufferInfo *)breadcrumb_buffer.id)->vk_buffer, breadcrumb_offset + sizeof(uint32_t), sizeof(uint32_t), p_data);
+	vkCmdFillBuffer(p_command_buffer, ((BufferInfo *)breadcrumb_buffer.id)->vk_buffer, breadcrumb_offset, sizeof(uint32_t), breadcrumb_id++);
+	vkCmdFillBuffer(p_command_buffer, ((BufferInfo *)breadcrumb_buffer.id)->vk_buffer, breadcrumb_offset + sizeof(uint32_t), sizeof(uint32_t), p_data);
 	breadcrumb_offset += sizeof(uint32_t) * 2u;
 	if (breadcrumb_offset >= BREADCRUMB_BUFFER_ENTRIES * sizeof(uint32_t) * 2u) {
 		breadcrumb_offset = 0u;
 	}
-#endif
 }
+#endif
 
 void RenderingDeviceDriverVulkan::on_device_lost() const {
 	if (device_functions.GetDeviceFaultInfoEXT == nullptr) {
@@ -7299,7 +7317,7 @@ void RenderingDeviceDriverVulkan::_print_breadcrumbs() {
 			last_breadcrumb_offset = biggest_id * sizeof(uint32_t) * 2u;
 		}
 
-		const size_t entries_to_print = 8u; // Note: The value is arbitrary.
+		const size_t entries_to_print = breadcrumb_labels.is_empty() ? 8u : 48u; // Note: The values are arbitrary.
 		for (size_t i = 0u; i < entries_to_print; ++i) {
 			const uint32_t last_breadcrumb = *reinterpret_cast<uint32_t *>(breadcrumb_ptr + last_breadcrumb_offset + sizeof(uint32_t));
 			const uint32_t phase = last_breadcrumb & uint32_t(~((1 << 16) - 1));
@@ -7342,6 +7360,10 @@ void RenderingDeviceDriverVulkan::_print_breadcrumbs() {
 					break;
 				case BreadcrumbMarker::UI_PASS:
 					error_msg += "UI_PASS";
+					break;
+				case BREADCRUMB_LABEL:
+					error_msg += "label " + String::utf8(breadcrumb_labels.is_empty() ? "" : breadcrumb_labels[last_breadcrumb_offset / (sizeof(uint32_t) * 2u)].get_data());
+					error_msg += " (ID " + itos(*reinterpret_cast<uint32_t *>(breadcrumb_ptr + last_breadcrumb_offset)) + ")";
 					break;
 				default:
 					error_msg += "UNKNOWN_BREADCRUMB(" + itos((uint32_t)phase) + ')';
