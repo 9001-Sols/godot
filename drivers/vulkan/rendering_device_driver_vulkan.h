@@ -47,6 +47,8 @@
 
 #include <drivers/vulkan/godot_vulkan.h>
 
+#include <atomic>
+
 class FileAccess;
 
 // Design principles:
@@ -233,6 +235,16 @@ private:
 	uint32_t breadcrumb_id = 0u;
 	// Mapped once at startup, so that printing after a hang does not call the driver.
 	const uint32_t *breadcrumb_mapped = nullptr;
+	struct BreadcrumbLabel {
+		static constexpr uint32_t INVALID_ID = UINT32_MAX;
+		std::atomic<uint32_t> id = INVALID_ID;
+		char name[128] = {};
+	};
+	// Names of the labels that were inserted as breadcrumbs, by buffer entry. The CPU records ahead of the GPU,
+	// so an entry's name is valid only if its ID matches the ID that the GPU wrote.
+	LocalVector<BreadcrumbLabel> breadcrumb_labels;
+	String _get_breadcrumb_label(uint32_t p_entry, uint32_t p_id) const;
+	void _write_breadcrumb(VkCommandBuffer p_command_buffer, uint32_t p_data, const char *p_label);
 #endif
 
 public:

@@ -34,13 +34,10 @@
 
 #include "core/config/engine.h"
 #include "core/config/project_settings.h"
+#include "core/os/os.h"
 #include "core/version.h"
 #include "drivers/vulkan/rendering_device_driver_vulkan.h"
 #include "drivers/vulkan/vulkan_hooks.h"
-
-#ifndef DEV_ENABLED
-#include "core/os/os.h"
-#endif
 
 #include <vk_enum_string_helper.h>
 
@@ -1051,7 +1048,18 @@ void RenderingContextDriverVulkan::surface_destroy(SurfaceID p_surface) {
 }
 
 bool RenderingContextDriverVulkan::is_debug_utils_enabled() const {
-	return enabled_instance_extension_names.has(VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
+	// Breadcrumb labels need the command labels, but not the extension.
+	return enabled_instance_extension_names.has(VK_EXT_DEBUG_UTILS_EXTENSION_NAME) || are_breadcrumb_labels_enabled();
+}
+
+// Records command labels as breadcrumbs, which help find the pass that hung.
+bool RenderingContextDriverVulkan::are_breadcrumb_labels_enabled() const {
+#if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
+	static const bool enabled = OS::get_singleton()->get_environment("GODOT_BREADCRUMB_LABELS") == "1";
+	return enabled;
+#else
+	return false;
+#endif
 }
 
 bool RenderingContextDriverVulkan::is_colorspace_supported() const {
