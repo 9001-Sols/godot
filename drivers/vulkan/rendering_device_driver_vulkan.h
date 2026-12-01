@@ -224,11 +224,15 @@ private:
 	VmaPool _find_or_create_small_allocs_pool(uint32_t p_mem_type_index);
 
 private:
+	void _print_breadcrumbs();
+
 #if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
 	// It's a circular buffer.
 	BufferID breadcrumb_buffer;
 	uint32_t breadcrumb_offset = 0u;
 	uint32_t breadcrumb_id = 0u;
+	// Mapped once at startup, so that printing after a hang does not call the driver.
+	const uint32_t *breadcrumb_mapped = nullptr;
 #endif
 
 public:

@@ -1882,6 +1882,13 @@ Error RenderingDeviceDriverVulkan::initialize(uint32_t p_device_index, uint32_t 
 
 #if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
 	breadcrumb_buffer = buffer_create(2u * sizeof(uint32_t) * BREADCRUMB_BUFFER_ENTRIES, BufferUsageBits::BUFFER_USAGE_TRANSFER_TO_BIT, MemoryAllocationType::MEMORY_ALLOCATION_TYPE_CPU, UINT64_MAX);
+	if (breadcrumb_buffer != BufferID()) {
+		// The CPU allocation type is host-coherent, so no flush or invalidate is needed.
+		void *ptr = nullptr;
+		if (vmaMapMemory(allocator, ((BufferInfo *)breadcrumb_buffer.id)->allocation.handle, &ptr) == VK_SUCCESS) {
+			breadcrumb_mapped = reinterpret_cast<const uint32_t *>(ptr);
+		}
+	}
 #endif
 
 #if defined(SWAPPY_FRAME_PACING_ENABLED)
@@ -3146,6 +3153,10 @@ void RenderingDeviceDriverVulkan::_print_queue_event(const QueueEvent &p_event) 
 }
 
 void RenderingDeviceDriverVulkan::_crash_fence_diagnostics(Fence *p_fence, uint64_t p_elapsed_usec, const char *p_reason, bool p_device_lost) {
+	if (!p_device_lost) {
+		// On a timeout, print the breadcrumbs first: they need no Vulkan call and no queue history lock.
+		_print_breadcrumbs();
+	}
 	{
 		// Never take a queue submit mutex here: a driver call on another queue may be stuck.
 		// This lock also keeps frame fences alive while querying their status.
@@ -3180,12 +3191,14 @@ void RenderingDeviceDriverVulkan::_crash_fence_diagnostics(Fence *p_fence, uint6
 		}
 		_err_print_error_asap("=== End Vulkan fence diagnostics ===");
 	}
-	// Keep the existing breadcrumbs and device fault report on device loss.
-	// A timeout skips these driver queries and goes straight to the minidump trap.
 	if (p_device_lost) {
 		print_lost_device_info();
+		CRASH_NOW_MSG(p_reason);
 	}
-	CRASH_NOW_MSG(p_reason);
+	// A timeout skips the driver's fault queries. It also does not use CRASH_NOW_MSG, as its script backtraces can block.
+	_err_print_error_asap(p_reason);
+	_err_flush_stdout();
+	GENERATE_TRAP();
 }
 
 RDD::FenceID RenderingDeviceDriverVulkan::fence_create() {
@@ -3235,7 +3248,8 @@ Error RenderingDeviceDriverVulkan::fence_wait(FenceID p_fence) {
 					MutexLock lock(queue_history_mutex);
 					frame_number = diagnostic_frame_number;
 				}
-				WARN_PRINT(vformat("Vulkan fence wait: frame=%d fence=0x%ux elapsed_ms=%d", frame_number, (uint64_t)fence->vk_fence, elapsed_usec / 1000));
+				// Not WARN_PRINT, which captures script backtraces and can block on a stuck thread.
+				_err_print_error_asap(vformat("Vulkan fence wait: frame=%d fence=0x%ux elapsed_ms=%d", frame_number, (uint64_t)fence->vk_fence, elapsed_usec / 1000), ERR_HANDLER_WARNING);
 				warned = true;
 			}
 			if (wait_result == VK_SUCCESS) {
@@ -7248,28 +7262,18 @@ void RenderingDeviceDriverVulkan::on_device_lost() const {
 	_err_print_error(FUNCTION_STR, __FILE__, __LINE__, context_driver->get_driver_and_device_memory_report());
 }
 
-void RenderingDeviceDriverVulkan::print_lost_device_info() {
+void RenderingDeviceDriverVulkan::_print_breadcrumbs() {
 #if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
 	{
 		String error_msg = "Printing last known breadcrumbs in reverse order (last executed first).";
 		if (!Engine::get_singleton()->is_accurate_breadcrumbs_enabled()) {
 			error_msg += "\nSome of them might be inaccurate. Try running with --accurate-breadcrumbs for precise information.";
 		}
-		_err_print_error(FUNCTION_STR, __FILE__, __LINE__, error_msg);
+		_err_print_error_asap(error_msg);
 	}
 
-	uint8_t *breadcrumb_ptr = nullptr;
-	VkResult map_result = VK_SUCCESS;
-
-	vmaFlushAllocation(allocator, ((BufferInfo *)breadcrumb_buffer.id)->allocation.handle, 0, BREADCRUMB_BUFFER_ENTRIES * sizeof(uint32_t) * 2u);
-	vmaInvalidateAllocation(allocator, ((BufferInfo *)breadcrumb_buffer.id)->allocation.handle, 0, BREADCRUMB_BUFFER_ENTRIES * sizeof(uint32_t) * 2u);
-	{
-		void *ptr = nullptr;
-		map_result = vmaMapMemory(allocator, ((BufferInfo *)breadcrumb_buffer.id)->allocation.handle, &ptr);
-		breadcrumb_ptr = reinterpret_cast<uint8_t *>(ptr);
-	}
-
-	if (breadcrumb_ptr && map_result == VK_SUCCESS) {
+	const uint8_t *breadcrumb_ptr = reinterpret_cast<const uint8_t *>(breadcrumb_mapped);
+	if (breadcrumb_ptr) {
 		uint32_t last_breadcrumb_offset = 0;
 		{
 			_err_print_error_asap("Searching last breadcrumb. We've sent up to ID: " + itos(breadcrumb_id - 1u));
@@ -7300,7 +7304,7 @@ void RenderingDeviceDriverVulkan::print_lost_device_info() {
 
 		const size_t entries_to_print = 8u; // Note: The value is arbitrary.
 		for (size_t i = 0u; i < entries_to_print; ++i) {
-			const uint32_t last_breadcrumb = *reinterpret_cast<uint32_t *>(breadcrumb_ptr + last_breadcrumb_offset + sizeof(uint32_t));
+			const uint32_t last_breadcrumb = *reinterpret_cast<const uint32_t *>(breadcrumb_ptr + last_breadcrumb_offset + sizeof(uint32_t));
 			const uint32_t phase = last_breadcrumb & uint32_t(~((1 << 16) - 1));
 			const uint32_t user_data = last_breadcrumb & ((1 << 16) - 1);
 			String error_msg = "Last known breadcrumb: ";
@@ -7359,13 +7363,14 @@ void RenderingDeviceDriverVulkan::print_lost_device_info() {
 			}
 			last_breadcrumb_offset -= sizeof(uint32_t) * 2u;
 		}
-
-		vmaUnmapMemory(allocator, ((BufferInfo *)breadcrumb_buffer.id)->allocation.handle);
-		breadcrumb_ptr = nullptr;
 	} else {
-		_err_print_error(FUNCTION_STR, __FILE__, __LINE__, "Couldn't map breadcrumb buffer. VkResult = " + itos(map_result));
+		_err_print_error_asap("The breadcrumb buffer is not mapped.");
 	}
 #endif
+}
+
+void RenderingDeviceDriverVulkan::print_lost_device_info() {
+	_print_breadcrumbs();
 	on_device_lost();
 }
 
@@ -7730,6 +7735,10 @@ RenderingDeviceDriverVulkan::RenderingDeviceDriverVulkan(RenderingContextDriverV
 RenderingDeviceDriverVulkan::~RenderingDeviceDriverVulkan() {
 #if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
 	if (breadcrumb_buffer != BufferID()) {
+		if (breadcrumb_mapped) {
+			vmaUnmapMemory(allocator, ((BufferInfo *)breadcrumb_buffer.id)->allocation.handle);
+			breadcrumb_mapped = nullptr;
+		}
 		buffer_free(breadcrumb_buffer);
 	}
 #endif
