@@ -3218,15 +3218,14 @@ Error RenderingDeviceDriverVulkan::fence_wait(FenceID p_fence) {
 	ERR_FAIL_COND_V_MSG(fence_status != VK_SUCCESS && fence_status != VK_NOT_READY, FAILED, vformat("Couldn't query Vulkan fence (VkResult error %d).", fence_status));
 	if (fence_status == VK_NOT_READY) {
 		const uint64_t started_usec = OS::get_singleton()->get_ticks_usec();
+		// Count completed wait slices, not wall-clock time, so a suspended process (debugger, dump writer, sleep) does not reach the deadline.
+		uint64_t waited_usec = 0;
 		bool warned = false;
 		while (true) {
-			uint64_t elapsed_usec = OS::get_singleton()->get_ticks_usec() - started_usec;
-			if (fence_timeout_usec != 0 && elapsed_usec >= fence_timeout_usec) {
-				_crash_fence_diagnostics(fence, elapsed_usec, "Vulkan fence wait timed out");
-			}
-			const uint64_t slice_usec = fence_timeout_usec == 0 ? 1000000 : MIN(uint64_t(1000000), fence_timeout_usec - elapsed_usec);
+			const uint64_t slice_usec = fence_timeout_usec == 0 ? 1000000 : MIN(uint64_t(1000000), fence_timeout_usec - waited_usec);
 			VkResult wait_result = vkWaitForFences(vk_device, 1, &fence->vk_fence, VK_TRUE, slice_usec * 1000);
-			elapsed_usec = OS::get_singleton()->get_ticks_usec() - started_usec;
+			const uint64_t elapsed_usec = OS::get_singleton()->get_ticks_usec() - started_usec;
+			waited_usec += slice_usec;
 			if (wait_result == VK_ERROR_DEVICE_LOST) {
 				_crash_fence_diagnostics(fence, elapsed_usec, "VK_ERROR_DEVICE_LOST from vkWaitForFences", true);
 			}
@@ -3243,6 +3242,10 @@ Error RenderingDeviceDriverVulkan::fence_wait(FenceID p_fence) {
 				break;
 			}
 			ERR_FAIL_COND_V_MSG(wait_result != VK_TIMEOUT, FAILED, vformat("Couldn't wait for Vulkan fence (VkResult error %d).", wait_result));
+			// The process can be suspended during the last slice, so check the fence again before crashing.
+			if (fence_timeout_usec != 0 && waited_usec >= fence_timeout_usec && vkGetFenceStatus(vk_device, fence->vk_fence) == VK_NOT_READY) {
+				_crash_fence_diagnostics(fence, elapsed_usec, "Vulkan fence wait timed out");
+			}
 		}
 	}
 
