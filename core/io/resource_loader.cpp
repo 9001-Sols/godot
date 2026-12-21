@@ -1084,10 +1084,18 @@ Ref<Resource> ResourceLoader::_load_complete_inner(LoadToken &p_load_token, Erro
 					load_task.cond_var = memnew(ConditionVariable);
 				}
 				load_task.awaiters_count++;
+				// While the main thread waits here it cannot flush its message queue, so loaders must not wait for it.
+				const bool main_thread = Thread::is_main_thread();
+				if (main_thread) {
+					main_thread_load_waits.increment();
+				}
 				do {
 					load_task.cond_var->wait(p_thread_load_lock);
 					DEV_ASSERT(thread_load_tasks.has(p_load_token.local_path) && p_load_token.get_reference_count());
 				} while (load_task.need_wait);
+				if (main_thread) {
+					main_thread_load_waits.decrement();
+				}
 				load_task.awaiters_count--;
 				if (load_task.awaiters_count == 0) {
 					memdelete(load_task.cond_var);
@@ -1141,9 +1149,14 @@ Ref<Resource> ResourceLoader::_load_complete_inner(LoadToken &p_load_token, Erro
 						}
 					}
 					if (!import_thread) { // Main thread is blocked by initial resource reimport, do not wait.
-						CoreBind::Semaphore done;
-						MessageQueue::get_main_singleton()->push_callable(callable_mp(&done, &CoreBind::Semaphore::post).bind(1));
-						done.wait();
+						// Stop waiting if the main thread blocks on a load itself: it cannot flush the queue until this load ends.
+						// The connections still happen at its next flush, which skips the post once this semaphore is freed.
+						Ref<CoreBind::Semaphore> done;
+						done.instantiate();
+						MessageQueue::get_main_singleton()->push_callable(callable_mp(done.ptr(), &CoreBind::Semaphore::post).bind(1));
+						while (!done->try_wait() && main_thread_load_waits.get() == 0) {
+							OS::get_singleton()->delay_usec(100);
+						}
 					}
 				}
 			}
@@ -1785,6 +1798,7 @@ bool ResourceLoader::abort_on_missing_resource = true;
 bool ResourceLoader::timestamp_on_load = false;
 
 thread_local bool ResourceLoader::import_thread = false;
+SafeNumeric<uint32_t> ResourceLoader::main_thread_load_waits;
 thread_local int ResourceLoader::load_nesting = 0;
 thread_local HashMap<int, HashMap<String, Ref<Resource>>> ResourceLoader::res_ref_overrides;
 thread_local ResourceLoader::ThreadLoadTask *ResourceLoader::curr_load_task = nullptr;

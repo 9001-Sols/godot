@@ -35,6 +35,7 @@
 #include "core/object/gdvirtual.gen.h"
 #include "core/object/worker_thread_pool.h"
 #include "core/os/thread.h"
+#include "core/templates/safe_refcount.h"
 
 namespace CoreBind {
 class ResourceLoader;
@@ -225,6 +226,7 @@ private:
 	static void _run_load_task(void *p_userdata);
 
 	static thread_local bool import_thread;
+	static SafeNumeric<uint32_t> main_thread_load_waits;
 	static thread_local int load_nesting;
 	static thread_local HashMap<int, HashMap<String, Ref<Resource>>> res_ref_overrides; // Outermost key is nesting level.
 	static thread_local ThreadLoadTask *curr_load_task;
