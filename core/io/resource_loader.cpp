@@ -1027,6 +1027,16 @@ void ResourceLoader::notify_dependency_error(const String &p_path, const String 
 	}
 }
 
+// Queued for the main thread by a loader that may already have moved on: each holds a reference to what it touches.
+static void _connect_changed_queued(const Ref<Resource> &p_source, const Callable &p_callable, uint32_t p_flags) {
+	ERR_FAIL_COND(p_source.is_null());
+	p_source->connect_changed(p_callable, p_flags);
+}
+
+static void _post_semaphore_queued(const Ref<CoreBind::Semaphore> &p_semaphore) {
+	p_semaphore->post();
+}
+
 Ref<Resource> ResourceLoader::_load_complete_inner(LoadToken &p_load_token, Error *r_error, MutexLock<SafeBinaryMutex<BINARY_MUTEX_TAG>> &p_thread_load_lock) {
 	if (r_error) {
 		*r_error = OK;
@@ -1066,7 +1076,14 @@ Ref<Resource> ResourceLoader::_load_complete_inner(LoadToken &p_load_token, Erro
 				// The wtp won't let us wait on tasks that are older than us. But ResourceLoader has its own
 				// deadlock detection and prevention in _run_load_task(), rely on that instead.
 				load_task.load_token->reference();
+				const bool main_thread = Thread::is_main_thread();
+				if (main_thread) {
+					main_thread_load_waits.increment();
+				}
 				_run_load_task(&load_task);
+				if (main_thread) {
+					main_thread_load_waits.decrement();
+				}
 
 				p_thread_load_lock.temp_relock();
 				load_task.awaited = true;
@@ -1145,16 +1162,16 @@ Ref<Resource> ResourceLoader::_load_complete_inner(LoadToken &p_load_token, Erro
 				if (!load_task_ptr->resource_changed_connections.is_empty()) {
 					for (const ThreadLoadTask::ResourceChangedConnection &rcc : load_task_ptr->resource_changed_connections) {
 						if (rcc.callable.is_valid()) {
-							MessageQueue::get_main_singleton()->push_callable(callable_mp(rcc.source, &Resource::connect_changed).bind(rcc.callable, rcc.flags));
+							MessageQueue::get_main_singleton()->push_callable(callable_mp_static(&_connect_changed_queued).bind(Ref<Resource>(rcc.source), rcc.callable, rcc.flags));
 						}
 					}
 					if (!import_thread) { // Main thread is blocked by initial resource reimport, do not wait.
 						// Stop waiting if the main thread blocks on a load itself: it cannot flush the queue until this load ends.
-						// The connections still happen at its next flush, which skips the post once this semaphore is freed.
+						// The connections still happen at its next flush.
 						Ref<CoreBind::Semaphore> done;
 						done.instantiate();
-						MessageQueue::get_main_singleton()->push_callable(callable_mp(done.ptr(), &CoreBind::Semaphore::post).bind(1));
-						while (!done->try_wait() && main_thread_load_waits.get() == 0) {
+						const bool queued = MessageQueue::get_main_singleton()->push_callable(callable_mp_static(&_post_semaphore_queued).bind(done)) == OK;
+						while (queued && !done->try_wait() && main_thread_load_waits.get() == 0) {
 							OS::get_singleton()->delay_usec(100);
 						}
 					}
